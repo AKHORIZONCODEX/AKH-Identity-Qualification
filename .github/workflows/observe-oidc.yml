@@ -1,0 +1,112 @@
+name: Synthetic OIDC claim observation
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: synthetic-oidc-observation
+  cancel-in-progress: false
+jobs:
+  observe:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    environment: oidc-qualification
+    timeout-minutes: 3
+    permissions:
+      id-token: write
+    steps:
+      - name: Observe allowlisted claims without retaining bearer token
+        shell: bash
+        run: |
+          python3 -I -B - <<'PY'
+          import base64, json, os, re, sys, time, urllib.parse, urllib.request
+
+          ISSUER = 'https://token.actions.githubusercontent.com'
+          AUDIENCE = 'https://example.invalid/synthetic-oidc-qualification/v1'
+          ENVIRONMENT = 'oidc-qualification'
+
+          def require(condition):
+              if not condition:
+                  raise ValueError('qualification rejected')
+
+          def unique_pairs(pairs):
+              obj = {}
+              for key, value in pairs:
+                  require(key not in obj)
+                  obj[key] = value
+              return obj
+
+          def decode_segment(segment):
+              require(0 < len(segment) <= 32768 and re.fullmatch(r'[A-Za-z0-9_-]+', segment))
+              raw = base64.b64decode(segment + '=' * (-len(segment) % 4), altchars=b'-_', validate=True)
+              result = json.loads(raw, object_pairs_hook=unique_pairs)
+              require(isinstance(result, dict))
+              return result
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise ValueError('redirect rejected')
+
+          def main():
+              require(os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch')
+              require(os.environ['GITHUB_REF'] == 'refs/heads/main')
+              repository = os.environ['GITHUB_REPOSITORY']
+              owner, name = repository.split('/')
+              require(name == 'AKH-Identity-Qualification')
+              require(re.fullmatch(r'[A-Za-z0-9-]{1,39}', owner))
+              owner_id = os.environ['GITHUB_REPOSITORY_OWNER_ID']
+              repo_id = os.environ['GITHUB_REPOSITORY_ID']
+              require(re.fullmatch(r'[1-9][0-9]{0,19}', owner_id))
+              require(re.fullmatch(r'[1-9][0-9]{0,19}', repo_id))
+              url = urllib.parse.urlsplit(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'])
+              require(url.scheme == 'https' and url.hostname is not None)
+              require(url.hostname.endswith('.actions.githubusercontent.com'))
+              require(url.username is None and url.password is None and url.port in (None, 443) and not url.fragment)
+              query = urllib.parse.parse_qsl(url.query, keep_blank_values=True)
+              require(all(k != 'audience' for k, _ in query))
+              query.append(('audience', AUDIENCE))
+              target = urllib.parse.urlunsplit(url._replace(query=urllib.parse.urlencode(query)))
+              request = urllib.request.Request(target, headers={
+                  'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN'],
+                  'Accept': 'application/json',
+              })
+              opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+              with opener.open(request, timeout=15) as response:
+                  require(response.status == 200)
+                  body = response.read(65537)
+              require(len(body) <= 65536)
+              token = json.loads(body, object_pairs_hook=unique_pairs)['value']
+              require(isinstance(token, str) and len(token) <= 65536)
+              parts = token.split('.')
+              require(len(parts) == 3)
+              header, claims = decode_segment(parts[0]), decode_segment(parts[1])
+              require(header.get('alg') == 'RS256' and bool(header.get('kid')))
+              require(re.fullmatch(r'[A-Za-z0-9_-]+', parts[2]))
+              expected_subject = f'repo:{owner}@{owner_id}/{name}@{repo_id}:environment:{ENVIRONMENT}'
+              expected = {
+                  'iss': ISSUER, 'aud': AUDIENCE, 'sub': expected_subject,
+                  'repository': repository, 'repository_id': repo_id,
+                  'repository_owner_id': owner_id, 'repository_visibility': 'public',
+                  'environment': ENVIRONMENT, 'ref': 'refs/heads/main',
+                  'event_name': 'workflow_dispatch', 'runner_environment': 'github-hosted',
+                  'workflow_ref': repository + '/.github/workflows/observe-oidc.yml@refs/heads/main',
+                  'sha': os.environ['GITHUB_SHA'],
+              }
+              require(re.fullmatch(r'[0-9a-f]{40}', expected['sha']))
+              for key, value in expected.items():
+                  require(claims.get(key) == value)
+              now = int(time.time())
+              for key in ('iat', 'nbf', 'exp'):
+                  require(type(claims.get(key)) is int)
+              require(claims['iat'] <= now + 60 and claims['nbf'] <= now + 60)
+              require(now < claims['exp'] and 0 < claims['exp'] - claims['iat'] <= 600)
+              # Only preselected public values are output. No JWT/header, jti, actor,
+              # endpoint, raw response, credential, artifacts or cloud API calls.
+              print(json.dumps({'classification': 'TLS_ISSUER_CLAIMS_OBSERVED_NOT_INDEPENDENT_SIGNATURE_ATTESTATION',
+                                'claims': expected}, sort_keys=True))
+
+          try:
+              main()
+          except Exception:
+              print('OIDC_OBSERVATION_REJECTED', file=sys.stderr)
+              sys.exit(1)
+          PY
